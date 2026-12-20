@@ -8,13 +8,31 @@ const stationTypes = {
   hybrid: "TRAM_HON_HOP",
 };
 
-// Điều kiện chung: chỉ lấy trạm đang hoạt động, chưa bị xóa
+// Điều kiện chung:
+// - Trạm đã hoạt động được hiển thị.
+// - Trạm OSM đang chờ duyệt vẫn được hiển thị với nhãn Chưa xác minh.
+// - Không hiển thị trạm đã xóa hoặc loại trạm ngừng hoạt động.
 const activeCondition = `
-  t.TrangThai = 'HOAT_DONG'
-  AND t.DaXoa = 0
-  AND lt.DangHoatDong = 1
+    t.DaXoa = 0
+    AND lt.DangHoatDong = 1
+    AND (
+        t.TrangThai = 'HOAT_DONG'
+        OR (
+            t.TrangThai = 'CHO_DUYET'
+            AND EXISTS (
+                SELECT 1
+                FROM dbo.Tram_NguonDuLieu tnd
+                INNER JOIN dbo.NguonDuLieu nd
+                    ON nd.MaNguon = tnd.MaNguon
+                WHERE tnd.MaTram = t.MaTram
+                  AND nd.MaNguonCode = 'OSM'
+                  AND nd.DangHoatDong = 1
+            )
+        )
+    )
 `;
 
+// Truy vấn thông tin chung của trạm
 const stationSelect = `
   SELECT
     t.MaTram,
@@ -33,14 +51,26 @@ const stationSelect = `
     t.DiemTrungBinh,
     t.TongLuotDanhGia,
     t.TrangThai,
+    t.NguonTao,
+
+    CASE
+        WHEN t.TrangThai = 'CHO_DUYET'
+            THEN CAST(1 AS BIT)
+        ELSE CAST(0 AS BIT)
+    END AS ChuaXacMinh,
+
     lt.MaLoaiTram,
     lt.TenLoai,
     lt.HoTroSac,
     lt.HoTroNhienLieu,
+
     anh.DuongDan AS AnhDaiDien
+
   FROM dbo.Tram t
+
   INNER JOIN dbo.LoaiTram lt
     ON t.MaLoaiTram = lt.MaLoaiTram
+
   OUTER APPLY (
     SELECT TOP 1 a.DuongDan
     FROM dbo.AnhTram a
@@ -66,7 +96,9 @@ exports.getAllStations = async (req, res) => {
 
     const keyword = (req.query.keyword || "").trim();
     const type = req.query.type;
+
     const page = Math.max(parseInt(req.query.page) || 1, 1);
+
     const limit = Math.min(
       Math.max(parseInt(req.query.limit) || 10, 1),
       100
@@ -99,7 +131,8 @@ exports.getAllStations = async (req, res) => {
       if (!category) {
         return res.status(400).json({
           success: false,
-          message: "Loại trạm không hợp lệ. Dùng charging, fuel hoặc hybrid.",
+          message:
+            "Loại trạm không hợp lệ. Dùng charging, fuel hoặc hybrid.",
         });
       }
 
@@ -112,9 +145,19 @@ exports.getAllStations = async (req, res) => {
       );
     }
 
-    request.input("offset", sql.Int, (page - 1) * limit);
-    request.input("limit", sql.Int, limit);
+    request.input(
+      "offset",
+      sql.Int,
+      (page - 1) * limit
+    );
 
+    request.input(
+      "limit",
+      sql.Int,
+      limit
+    );
+
+    // Đếm tổng số trạm
     const countResult = await request.query(`
       SELECT COUNT_BIG(*) AS total
       FROM dbo.Tram t
@@ -123,6 +166,7 @@ exports.getAllStations = async (req, res) => {
       ${where};
     `);
 
+    // Lấy danh sách trạm
     const dataResult = await request.query(`
       ${stationSelect}
       ${where}
@@ -133,7 +177,7 @@ exports.getAllStations = async (req, res) => {
 
     const total = Number(countResult.recordset[0].total);
 
-    res.json({
+    return res.json({
       success: true,
       message: "Lấy danh sách trạm thành công!",
       pagination: {
@@ -147,7 +191,7 @@ exports.getAllStations = async (req, res) => {
   } catch (error) {
     console.error("getAllStations:", error);
 
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: "Lỗi khi lấy danh sách trạm.",
     });
@@ -169,6 +213,7 @@ exports.getNearbyStations = async (req, res) => {
     const radiusKm = Number(req.query.radiusKm || 10);
     const type = req.query.type;
 
+    // Kiểm tra tọa độ
     if (
       !Number.isFinite(latitude) ||
       latitude < -90 ||
@@ -183,6 +228,7 @@ exports.getNearbyStations = async (req, res) => {
       });
     }
 
+    // Kiểm tra bán kính tìm kiếm
     if (
       !Number.isFinite(radiusKm) ||
       radiusKm <= 0 ||
@@ -197,9 +243,23 @@ exports.getNearbyStations = async (req, res) => {
     const pool = await poolPromise;
     const request = pool.request();
 
-    request.input("latitude", sql.Decimal(10, 7), latitude);
-    request.input("longitude", sql.Decimal(10, 7), longitude);
-    request.input("radiusKm", sql.Decimal(8, 2), radiusKm);
+    request.input(
+      "latitude",
+      sql.Decimal(10, 7),
+      latitude
+    );
+
+    request.input(
+      "longitude",
+      sql.Decimal(10, 7),
+      longitude
+    );
+
+    request.input(
+      "radiusKm",
+      sql.Decimal(8, 2),
+      radiusKm
+    );
 
     let where = `WHERE ${activeCondition}`;
 
@@ -239,20 +299,35 @@ exports.getNearbyStations = async (req, res) => {
         t.MoTa,
         t.DiemTrungBinh,
         t.TongLuotDanhGia,
+        t.TrangThai,
+        t.NguonTao,
+
+        CASE
+            WHEN t.TrangThai = 'CHO_DUYET'
+                THEN CAST(1 AS BIT)
+            ELSE CAST(0 AS BIT)
+        END AS ChuaXacMinh,
+
         lt.TenLoai,
         lt.HoTroSac,
         lt.HoTroNhienLieu,
+
         anh.DuongDan AS AnhDaiDien,
+
         kc.KhoangCachKm
+
       FROM dbo.Tram t
+
       INNER JOIN dbo.LoaiTram lt
         ON t.MaLoaiTram = lt.MaLoaiTram
+
       OUTER APPLY (
         SELECT TOP 1 a.DuongDan
         FROM dbo.AnhTram a
         WHERE a.MaTram = t.MaTram
         ORDER BY a.LaAnhDaiDien DESC, a.MaAnh DESC
       ) anh
+
       CROSS APPLY (
         SELECT
           geography::Point(
@@ -267,12 +342,14 @@ exports.getNearbyStations = async (req, res) => {
             )
           ) / 1000.0 AS KhoangCachKm
       ) kc
+
       ${where}
         AND kc.KhoangCachKm <= @radiusKm
+
       ORDER BY kc.KhoangCachKm ASC;
     `);
 
-    res.json({
+    return res.json({
       success: true,
       message: "Tìm trạm gần vị trí thành công!",
       location: {
@@ -286,7 +363,7 @@ exports.getNearbyStations = async (req, res) => {
   } catch (error) {
     console.error("getNearbyStations:", error);
 
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: "Lỗi khi tìm trạm gần vị trí.",
     });
@@ -311,7 +388,7 @@ exports.getStationCategories = async (req, res) => {
       ORDER BY MaLoaiTram;
     `);
 
-    res.json({
+    return res.json({
       success: true,
       total: result.recordset.length,
       data: result.recordset,
@@ -319,7 +396,7 @@ exports.getStationCategories = async (req, res) => {
   } catch (error) {
     console.error("getStationCategories:", error);
 
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: "Lỗi khi lấy danh mục loại trạm.",
     });
@@ -358,6 +435,7 @@ exports.getStationById = async (req, res) => {
 
     const station = result.recordset[0];
 
+    // Lấy danh sách hình ảnh
     const images = await pool.request()
       .input("id", sql.BigInt, id)
       .query(`
@@ -371,6 +449,7 @@ exports.getStationById = async (req, res) => {
         ORDER BY LaAnhDaiDien DESC, MaAnh DESC;
       `);
 
+    // Lấy danh sách dịch vụ tiện ích
     const services = await pool.request()
       .input("id", sql.BigInt, id)
       .query(`
@@ -387,7 +466,7 @@ exports.getStationById = async (req, res) => {
           AND dv.DangHoatDong = 1;
       `);
 
-    res.json({
+    return res.json({
       success: true,
       data: {
         ...station,
@@ -398,7 +477,7 @@ exports.getStationById = async (req, res) => {
   } catch (error) {
     console.error("getStationById:", error);
 
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: "Lỗi khi lấy thông tin trạm.",
     });
