@@ -3,6 +3,7 @@ import "../styles/StationList.css";
 
 function StationList({
     stations = [],
+    total = null,
     selectedStation,
     onSelectStation,
     loading = false
@@ -54,21 +55,25 @@ function StationList({
         );
     }
 
+    const countLabel =
+        total != null && total > stations.length
+            ? `${stations.length}/${total}`
+            : stations.length;
+
     return (
         <div className="station-list-panel">
             <div className="station-list-heading">
                 <div>
                     <h3>Danh sách trạm</h3>
-                    <p>Các trạm đang hiển thị trên bản đồ</p>
+                    <p>Các trạm trong khung nhìn bản đồ</p>
                 </div>
-                <span className="station-list-count">
-                    {stations.length}
-                </span>
+                <span className="station-list-count">{countLabel}</span>
             </div>
 
             {stations.length === 0 ? (
                 <div className="station-list-empty">
-                    Không tìm thấy trạm phù hợp.
+                    Không có trạm nào trong khung nhìn này. Hãy kéo hoặc
+                    thu nhỏ bản đồ.
                 </div>
             ) : (
                 <div className="station-list-items" ref={listRef}>

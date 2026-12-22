@@ -1,11 +1,13 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import "../styles/Home.css";
 import MapView from "../components/MapView";
 import StationList from "../components/StationList";
 import StationDetailModal from "../components/StationDetailModal";
+import Navbar from "../components/Navbar";
 import {
-    getAllStations,
-    getNearbyStations
+    getMapPoints,
+    getStationsInBounds,
+    getStationById
 } from "../../services/api";
 import {
     getRoute,
@@ -13,6 +15,33 @@ import {
     formatDistance,
     formatDuration
 } from "../../services/routing";
+
+const LIST_LIMIT = 100;
+
+const toRad = (degree) => (degree * Math.PI) / 180;
+
+// Khoảng cách giữa hai tọa độ (km)
+const distanceKm = (lat1, lon1, lat2, lon2) => {
+    const earthRadius = 6371;
+    const dLat = toRad(lat2 - lat1);
+    const dLon = toRad(lon2 - lon1);
+
+    const a =
+        Math.sin(dLat / 2) ** 2 +
+        Math.cos(toRad(lat1)) *
+            Math.cos(toRad(lat2)) *
+            Math.sin(dLon / 2) ** 2;
+
+    return 2 * earthRadius * Math.asin(Math.sqrt(a));
+};
+
+const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
+
+const letterToType = (letter) => {
+    if (letter === "S") return "TRAM_SAC";
+    if (letter === "H") return "TRAM_HON_HOP";
+    return "TRAM_NHIEN_LIEU";
+};
 
 function Home() {
     const [location, setLocation] = useState(null);
@@ -23,9 +52,24 @@ function Home() {
     // Bán kính tìm kiếm, mặc định 20 km
     const [radiusKm, setRadiusKm] = useState(20);
 
-    const [stations, setStations] = useState([]);
-    const [loadingStations, setLoadingStations] = useState(true);
+    // Toàn bộ điểm trạm (dạng nhẹ) để vẽ marker và gom cụm
+    const [points, setPoints] = useState([]);
+    const [pointsTruncated, setPointsTruncated] = useState(false);
+    const [loadingPoints, setLoadingPoints] = useState(true);
+
+    // Danh sách bên phải: các trạm trong khung nhìn bản đồ
+    const [view, setView] = useState(null);
+    const [listStations, setListStations] = useState([]);
+    const [listTotal, setListTotal] = useState(0);
+    const [listLoading, setListLoading] = useState(false);
+    const [refreshTick, setRefreshTick] = useState(0);
+
     const [searching, setSearching] = useState(false);
+    const [fitTick, setFitTick] = useState(0);
+
+    // Đã bấm "Tìm kiếm trạm": hiện vòng tròn và chỉ lọc danh sách theo bán kính
+    const [searchActive, setSearchActive] = useState(false);
+
     const [apiError, setApiError] = useState("");
     const [selectedStation, setSelectedStation] = useState(null);
 
@@ -50,56 +94,158 @@ function Home() {
         setRouteLoading(false);
     };
 
-    const [searchMode, setSearchMode] = useState("all");
-
-    // Lọc trạm theo loại được chọn
-    const displayedStations = useMemo(() => {
+    // Lọc điểm trên bản đồ theo loại được chọn (trạm hỗn hợp hiện ở cả hai tab)
+    const filteredPoints = useMemo(() => {
         if (stationType === "charging") {
-            return stations.filter(
-                (station) => station.TenLoai === "TRAM_SAC"
-            );
+            return points.filter((p) => p.t === "S" || p.t === "H");
         }
 
         if (stationType === "fuel") {
-            return stations.filter(
-                (station) => station.TenLoai === "TRAM_NHIEN_LIEU"
-            );
+            return points.filter((p) => p.t === "N" || p.t === "H");
         }
 
-        return stations;
-    }, [stations, stationType]);
+        return points;
+    }, [points, stationType]);
 
-    // Tải toàn bộ trạm từ Backend
-    const loadAllStations = async () => {
-        setLoadingStations(true);
+    const unverifiedCount = useMemo(
+        () => filteredPoints.filter((p) => p.u === 1).length,
+        [filteredPoints]
+    );
+
+    // Tải toàn bộ điểm trạm
+    const loadPoints = async (refresh = false) => {
+        setLoadingPoints(true);
         setApiError("");
-        setSelectedStation(null);
-        clearRoute();
 
         try {
-            const result = await getAllStations();
+            const result = await getMapPoints(refresh);
 
             if (result.success) {
-                setStations(result.data || []);
-                setSearchMode("all");
+                setPoints(result.data || []);
+                setPointsTruncated(!!result.truncated);
             } else {
                 setApiError(
-                    result.message || "Không thể tải danh sách trạm."
+                    result.message || "Không thể tải dữ liệu bản đồ."
                 );
             }
         } catch (error) {
-            setApiError(
-                error.message || "Không thể kết nối máy chủ."
-            );
+            setApiError(error.message || "Không thể kết nối máy chủ.");
         } finally {
-            setLoadingStations(false);
+            setLoadingPoints(false);
         }
     };
 
-    // Tự động tải trạm khi mở trang
     useEffect(() => {
-        loadAllStations();
+        loadPoints();
     }, []);
+
+    const handleRefresh = () => {
+        setSelectedStation(null);
+        clearRoute();
+        loadPoints(true);
+        setRefreshTick((tick) => tick + 1);
+    };
+
+    // Bản đồ báo khung nhìn mới
+    const handleViewChange = useCallback((nextView) => {
+        setView(nextView);
+    }, []);
+
+    // Tải danh sách trạm trong khung nhìn (chờ 350ms sau lần kéo cuối, hủy yêu cầu cũ)
+    useEffect(() => {
+        if (!view) return;
+
+        const controller = new AbortController();
+
+        const timer = setTimeout(async () => {
+            setListLoading(true);
+
+            try {
+                const result = await getStationsInBounds(
+                    {
+                        south: clamp(view.south, -90, 90),
+                        north: clamp(view.north, -90, 90),
+                        west: clamp(view.west, -180, 180),
+                        east: clamp(view.east, -180, 180),
+                        centerLat: view.centerLat,
+                        centerLng: view.centerLng,
+                        type: stationType,
+                        limit: LIST_LIMIT
+                    },
+                    controller.signal
+                );
+
+                if (result.success) {
+                    setListStations(result.data || []);
+                    setListTotal(result.total || 0);
+                }
+            } catch (error) {
+                if (error.name !== "AbortError") {
+                    setApiError(
+                        error.message || "Không thể tải danh sách trạm."
+                    );
+                }
+            } finally {
+                if (!controller.signal.aborted) {
+                    setListLoading(false);
+                }
+            }
+        }, 350);
+
+        return () => {
+            clearTimeout(timer);
+            controller.abort();
+        };
+    }, [view, stationType, refreshTick]);
+
+    // Có vị trí tìm kiếm thì hiện khoảng cách và sắp theo khoảng cách.
+    // Sau khi bấm Tìm kiếm thì chỉ giữ trạm nằm trong bán kính.
+    const listWithDistance = useMemo(() => {
+        if (!location) return listStations;
+
+        const withDistance = listStations
+            .map((station) => ({
+                ...station,
+                KhoangCachKm: distanceKm(
+                    location.latitude,
+                    location.longitude,
+                    Number(station.ViDo),
+                    Number(station.KinhDo)
+                )
+            }))
+            .sort((a, b) => a.KhoangCachKm - b.KhoangCachKm);
+
+        return searchActive
+            ? withDistance.filter(
+                  (station) => station.KhoangCachKm <= radiusKm
+              )
+            : withDistance;
+    }, [listStations, location, searchActive, radiusKm]);
+
+    // Khoảng cách từ vị trí tìm kiếm đến trạm đang chọn
+    const selectedDistance = useMemo(() => {
+        if (!selectedStation) return null;
+
+        if (selectedStation.KhoangCachKm != null) {
+            return Number(selectedStation.KhoangCachKm);
+        }
+
+        if (!location) return null;
+
+        const latitude = Number(selectedStation.ViDo);
+        const longitude = Number(selectedStation.KinhDo);
+
+        if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+            return null;
+        }
+
+        return distanceKm(
+            location.latitude,
+            location.longitude,
+            latitude,
+            longitude
+        );
+    }, [selectedStation, location]);
 
     // Xử lý kết quả GPS
     const handleLocationSuccess = (position) => {
@@ -158,7 +304,8 @@ function Home() {
         );
     };
 
-    // Tìm trạm gần vị trí hiện tại hoặc địa chỉ nhập vào
+    // Tìm trạm quanh vị trí hiện tại hoặc địa chỉ nhập vào:
+    // đưa bản đồ đến đó, danh sách tự tải theo khung nhìn rồi lọc theo bán kính.
     const handleSearch = async () => {
         if (!address.trim() && !location) {
             alert("Vui lòng nhập địa chỉ hoặc bật định vị để tìm trạm.");
@@ -171,9 +318,6 @@ function Home() {
         clearRoute();
 
         try {
-            let latitude;
-            let longitude;
-
             // Trường hợp người dùng nhập địa chỉ
             if (address.trim()) {
                 const geocodeUrl =
@@ -204,55 +348,56 @@ function Home() {
                     );
                 }
 
-                latitude = Number(bestCandidate.location.y);
-                longitude = Number(bestCandidate.location.x);
-
-                // Cập nhật vị trí tìm kiếm để bản đồ di chuyển đến đó
                 setLocation({
-                    latitude,
-                    longitude
+                    latitude: Number(bestCandidate.location.y),
+                    longitude: Number(bestCandidate.location.x)
                 });
 
                 setLocationStatus("address");
-            } else {
-                // Trường hợp sử dụng GPS
-                latitude = location.latitude;
-                longitude = location.longitude;
             }
 
-            // Tìm trạm theo bán kính người dùng đã chọn
-            const result = await getNearbyStations(
-                latitude,
-                longitude,
-                radiusKm
-            );
-
-            if (result.success) {
-                setStations(result.data || []);
-                setSearchMode("nearby");
-            } else {
-                setApiError(
-                    result.message || "Không thể tìm trạm gần vị trí này."
-                );
-            }
+            // Ép bản đồ zoom lại vừa vòng tròn bán kính, kể cả khi vị trí không đổi
+            setFitTick((tick) => tick + 1);
+            setSearchActive(true);
         } catch (error) {
             console.error("Search Error:", error);
 
-            setApiError(
-                error.message || "Có lỗi xảy ra khi tìm kiếm."
-            );
+            setApiError(error.message || "Có lỗi xảy ra khi tìm kiếm.");
         } finally {
             setSearching(false);
         }
     };
 
-    // Chọn trạm để xem thông tin
-    const handleSelectStation = (station) => {
-        setSelectedStation(station);
+    // Bấm marker trên bản đồ: hiện thẻ ngay bằng dữ liệu nhẹ, rồi tải chi tiết bổ sung
+    const handleSelectPoint = (point) => {
+        const id = point.id;
+
+        setSelectedStation({
+            MaTram: id,
+            Ten: point.n,
+            DiaChi: "",
+            ViDo: point.lat,
+            KinhDo: point.lng,
+            TenLoai: letterToType(point.t),
+            ChuaXacMinh: point.u === 1,
+            NguonTao: point.u === 1 ? "NGUON_BEN_NGOAI" : null
+        });
+
+        getStationById(id)
+            .then((result) => {
+                if (!result.success) return;
+
+                setSelectedStation((previous) =>
+                    previous && String(previous.MaTram) === String(id)
+                        ? { ...previous, ...result.data }
+                        : previous
+                );
+            })
+            .catch(() => {});
     };
 
     // Chọn trạm từ danh sách: chọn trạm và yêu cầu bản đồ bay đến đó.
-    // Dùng tick để bấm lại cùng một trạm vẫn bay và mở lại popup.
+    // Dùng tick để bấm lại cùng một trạm vẫn bay.
     const handleSelectFromList = (station) => {
         setSelectedStation(station);
         setFocusRequest({ station, tick: Date.now() });
@@ -331,31 +476,7 @@ function Home() {
     return (
         <div className="home-page">
 
-            {/* HEADER */}
-            <header className="home-header">
-                <div className="home-logo">
-                    <div className="logo-icon">⚡</div>
-                    <span>
-                        EV<span>Connect</span>
-                    </span>
-                </div>
-
-                <nav className="home-nav">
-                    <a href="#home">Trang chủ</a>
-                    <a href="#search">Tìm kiếm trạm</a>
-                    <a href="#features">Giới thiệu</a>
-                </nav>
-
-                <div className="header-actions">
-                    <span className="guest-label">
-                        <span></span> Khách truy cập
-                    </span>
-
-                    <button className="header-login" type="button">
-                        Đăng nhập
-                    </button>
-                </div>
-            </header>
+            <Navbar />
 
             <main id="home">
                 <section className="home-hero">
@@ -429,6 +550,9 @@ function Home() {
                                     onChange={(e) =>
                                         setAddress(e.target.value)
                                     }
+                                    onKeyDown={(e) => {
+                                        if (e.key === "Enter") handleSearch();
+                                    }}
                                 />
 
                                 <button
@@ -514,33 +638,46 @@ function Home() {
                             <div>
                                 <strong>Bản đồ trạm xung quanh</strong>
                                 <small>
-                                    {searchMode === "nearby"
-                                        ? `Các trạm trong bán kính ${radiusKm} km`
-                                        : "Dữ liệu trạm từ EVConnect"}
+                                    {searchActive
+                                        ? `Danh sách chỉ hiện trạm trong bán kính ${radiusKm} km quanh vị trí tìm kiếm`
+                                        : "Dữ liệu trạm từ EVConnect và OpenStreetMap"}
                                 </small>
                             </div>
 
-                            <button
-                                type="button"
-                                onClick={loadAllStations}
-                                disabled={loadingStations}
-                                title="Tải lại danh sách trạm"
-                            >
-                                ↻ Làm mới
-                            </button>
+                            <div style={{ display: "flex", gap: 8 }}>
+                                {searchActive && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setSearchActive(false)}
+                                    >
+                                        ✕ Bỏ vòng tròn
+                                    </button>
+                                )}
+
+                                <button
+                                    type="button"
+                                    onClick={handleRefresh}
+                                    disabled={loadingPoints}
+                                    title="Tải lại dữ liệu trạm"
+                                >
+                                    ↻ Làm mới
+                                </button>
+                            </div>
                         </div>
 
                         <div className="station-map-layout">
                             <div className="station-map-frame">
                                 <MapView
-                                    stations={displayedStations}
+                                    points={filteredPoints}
                                     location={location}
-                                    onSelectStation={handleSelectStation}
+                                    onSelectPoint={handleSelectPoint}
+                                    onViewChange={handleViewChange}
                                     selectedStation={selectedStation}
                                     focusRequest={focusRequest}
                                     route={activeRoute}
                                     radiusKm={radiusKm}
-                                    searchMode={searchMode}
+                                    fitTick={fitTick}
+                                    showRadius={searchActive}
                                 />
 
                                 {/* THÔNG TIN TRẠM: nổi trên bản đồ */}
@@ -680,13 +817,11 @@ function Home() {
                                             </strong>
                                         </div>
 
-                                        {selectedStation.KhoangCachKm != null && (
+                                        {selectedDistance != null && (
                                             <div className="detail-row">
                                                 <span>Khoảng cách</span>
                                                 <strong>
-                                                    {Number(
-                                                        selectedStation.KhoangCachKm
-                                                    ).toFixed(2)}{" "}
+                                                    {selectedDistance.toFixed(2)}{" "}
                                                     km
                                                 </strong>
                                             </div>
@@ -704,38 +839,51 @@ function Home() {
                             </div>
 
                             <StationList
-                                stations={displayedStations}
+                                stations={listWithDistance}
+                                total={
+                                    searchActive
+                                        ? listWithDistance.length
+                                        : listTotal
+                                }
                                 selectedStation={selectedStation}
                                 onSelectStation={handleSelectFromList}
-                                loading={loadingStations}
+                                loading={
+                                    loadingPoints ||
+                                    (listLoading && listStations.length === 0)
+                                }
                             />
                         </div>
 
                         <div className="map-summary">
                             <div>
-                                <strong>{displayedStations.length}</strong>
-                                <span>trạm đang hiển thị</span>
+                                <strong>
+                                    {filteredPoints.length.toLocaleString("vi-VN")}
+                                </strong>
+                                <span>trạm trên bản đồ</span>
                             </div>
 
                             <div>
                                 <strong>
-                                    {
-                                        displayedStations.filter(
-                                            (station) => station.ChuaXacMinh
-                                        ).length
-                                    }
+                                    {unverifiedCount.toLocaleString("vi-VN")}
                                 </strong>
                                 <span>trạm chưa xác minh</span>
                             </div>
                         </div>
 
+                        {pointsTruncated && (
+                            <div className="map-message">
+                                Dữ liệu quá lớn, bản đồ chỉ hiển thị 50.000
+                                trạm đầu tiên.
+                            </div>
+                        )}
+
                         {apiError && (
                             <div className="map-error">{apiError}</div>
                         )}
 
-                        {!loadingStations &&
+                        {!loadingPoints &&
                             !apiError &&
-                            displayedStations.length === 0 && (
+                            filteredPoints.length === 0 && (
                                 <div className="map-message">
                                     Chưa có trạm thuộc loại này trong dữ liệu.
                                 </div>
@@ -791,7 +939,18 @@ function Home() {
 
             <footer className="home-footer">
                 <strong>EVConnect</strong>
-                <span>© 2026 - Hệ thống tìm kiếm và quản lý trạm.</span>
+                <span>
+                    © 2026 - Hệ thống tìm kiếm và quản lý trạm. Dữ liệu trạm ©{" "}
+                    <a
+                        href="https://www.openstreetmap.org/copyright"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        style={{ color: "#b9e96c" }}
+                    >
+                        OpenStreetMap contributors
+                    </a>
+                    .
+                </span>
             </footer>
 
             {/* CỬA SỔ CHI TIẾT TRẠM */}

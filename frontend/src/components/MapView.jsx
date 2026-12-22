@@ -1,40 +1,98 @@
-import React, { useEffect, useMemo, useRef } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
     MapContainer,
     TileLayer,
     Marker,
     Popup,
     Polyline,
-    useMap
+    useMap,
+    useMapEvents
 } from "react-leaflet";
 import L from "leaflet";
+import Supercluster from "supercluster";
 import "leaflet/dist/leaflet.css";
 
-const DEFAULT_CENTER = [10.46, 105.63];
+// Mặc định nhìn toàn Việt Nam, khi có vị trí GPS thì bay đến vị trí đó
+const DEFAULT_CENTER = [14.8, 106.5];
+const DEFAULT_ZOOM = 6;
 
-// Mức zoom khi bay đến một trạm
-const FOCUS_ZOOM = 16;
+// Mức zoom khi bay đến một trạm (phải lớn hơn CLUSTER_MAX_ZOOM
+// để trạm luôn hiện thành marker riêng)
+const FOCUS_ZOOM = 17;
 
-// Tạo biểu tượng marker theo loại trạm
-const createStationIcon = (station) => {
-    const isCharging = station.TenLoai === "TRAM_SAC";
-    const isUnverified = station.ChuaXacMinh === true;
+// Từ mức zoom này trở lên thì không gom cụm nữa
+const CLUSTER_MAX_ZOOM = 16;
+const MAX_MAP_ZOOM = 19;
 
-    const symbol = isCharging ? "⚡" : "⛽";
+// ======================================================
+// BIỂU TƯỢNG
+// ======================================================
 
-    const className = [
-        "ev-marker",
-        isCharging ? "charging-marker" : "fuel-marker",
-        isUnverified ? "unverified-marker" : ""
-    ].join(" ");
+const typeLetter = (tenLoai) => {
+    if (tenLoai === "TRAM_SAC") return "S";
+    if (tenLoai === "TRAM_HON_HOP") return "H";
+    return "N";
+};
 
-    return L.divIcon({
-        className: "ev-marker-wrapper",
-        html: `<div class="${className}"><span class="ev-marker-symbol">${symbol}</span></div>`,
-        iconSize: [42, 42],
-        iconAnchor: [21, 42],
-        popupAnchor: [0, -40]
-    });
+// Cache icon theo (loại, chưa xác minh, được chọn) để không tạo lại hàng nghìn lần
+const pointIconCache = new Map();
+
+const getPointIcon = (type, unverified, selected) => {
+    const key = `${type}${unverified ? 1 : 0}${selected ? 1 : 0}`;
+    let icon = pointIconCache.get(key);
+
+    if (!icon) {
+        const kindClass =
+            type === "S"
+                ? "charging-marker"
+                : type === "H"
+                    ? "hybrid-marker"
+                    : "fuel-marker";
+
+        const symbol = type === "N" ? "⛽" : "⚡";
+
+        const className = [
+            "ev-marker",
+            kindClass,
+            unverified ? "unverified-marker" : ""
+        ].join(" ");
+
+        icon = L.divIcon({
+            className: `ev-marker-wrapper${selected ? " selected-marker" : ""}`,
+            html: `<div class="${className}"><span class="ev-marker-symbol">${symbol}</span></div>`,
+            iconSize: [42, 42],
+            iconAnchor: [21, 42]
+        });
+
+        pointIconCache.set(key, icon);
+    }
+
+    return icon;
+};
+
+const clusterIconCache = new Map();
+
+const formatCount = (count) =>
+    count >= 1000 ? `${(count / 1000).toFixed(count >= 10000 ? 0 : 1)}k` : String(count);
+
+const getClusterIcon = (count) => {
+    const label = formatCount(count);
+    let icon = clusterIconCache.get(label);
+
+    if (!icon) {
+        const size = count < 10 ? 38 : count < 100 ? 44 : count < 1000 ? 52 : 60;
+
+        icon = L.divIcon({
+            className: "ev-cluster-wrapper",
+            html: `<div class="ev-cluster">${label}</div>`,
+            iconSize: [size, size],
+            iconAnchor: [size / 2, size / 2]
+        });
+
+        clusterIconCache.set(label, icon);
+    }
+
+    return icon;
 };
 
 // Marker vị trí hiện tại
@@ -45,108 +103,225 @@ const currentLocationIcon = L.divIcon({
     iconAnchor: [12, 12]
 });
 
-// Tính tọa độ các điểm nằm trên đường tròn
-const getCirclePoints = (latitude, longitude, radiusKm) => {
-    const points = [];
-    const earthRadius = 6371;
-    const distance = radiusKm / earthRadius;
-    const lat1 = latitude * Math.PI / 180;
-    const lon1 = longitude * Math.PI / 180;
+// ======================================================
+// TIỆN ÍCH
+// ======================================================
 
-    for (let i = 0; i < 120; i++) {
-        const bearing = (i * 360 / 120) * Math.PI / 180;
+const readView = (map) => {
+    const bounds = map.getBounds();
 
-        const lat2 = Math.asin(
-            Math.sin(lat1) * Math.cos(distance) +
-            Math.cos(lat1) * Math.sin(distance) * Math.cos(bearing)
-        );
-
-        const lon2 = lon1 + Math.atan2(
-            Math.sin(bearing) * Math.sin(distance) * Math.cos(lat1),
-            Math.cos(distance) - Math.sin(lat1) * Math.sin(lat2)
-        );
-
-        points.push([
-            lat2 * 180 / Math.PI,
-            lon2 * 180 / Math.PI
-        ]);
-    }
-
-    return points;
+    return {
+        south: bounds.getSouth(),
+        west: bounds.getWest(),
+        north: bounds.getNorth(),
+        east: bounds.getEast(),
+        zoom: map.getZoom()
+    };
 };
 
-// Cập nhật tâm và phạm vi bản đồ
-function MapUpdater({ location, stations, radiusKm }) {
+// ======================================================
+// CÁC LỚP BẢN ĐỒ
+// ======================================================
+
+// Báo khung nhìn hiện tại cho Home (để tải danh sách bên phải)
+function ViewReporter({ onViewChange }) {
     const map = useMap();
+    const callbackRef = useRef(onViewChange);
 
     useEffect(() => {
-        // Có vị trí: zoom vừa khít vòng tròn bán kính đang chọn
-        if (location) {
-            const latitude = Number(location.latitude);
-            const longitude = Number(location.longitude);
+        callbackRef.current = onViewChange;
+    }, [onViewChange]);
 
-            if (
-                !Number.isFinite(latitude) ||
-                !Number.isFinite(longitude)
-            ) {
-                return;
-            }
+    const report = () => {
+        const view = readView(map);
+        const center = map.getCenter();
 
-            const bounds = L.latLng(latitude, longitude).toBounds(
-                radiusKm * 2000
-            );
+        callbackRef.current?.({
+            ...view,
+            centerLat: center.lat,
+            centerLng: center.lng
+        });
+    };
 
-            map.fitBounds(bounds, {
-                padding: [35, 35],
-                maxZoom: 14,
-                animate: true
-            });
+    useMapEvents({ moveend: report });
 
-            return;
-        }
-
-        // Chưa có vị trí: zoom theo các trạm
-        const validStations = stations.filter(
-            (station) =>
-                Number.isFinite(Number(station.ViDo)) &&
-                Number.isFinite(Number(station.KinhDo))
-        );
-
-        if (validStations.length > 0) {
-            const bounds = L.latLngBounds(
-                validStations.map((station) => [
-                    Number(station.ViDo),
-                    Number(station.KinhDo)
-                ])
-            );
-
-            map.fitBounds(bounds, {
-                padding: [35, 35],
-                maxZoom: 14
-            });
-        }
-    }, [location, stations, radiusKm, map]);
+    useEffect(() => {
+        report();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
 
     return null;
 }
 
-// Khi bấm trạm trong danh sách: bay đến trạm rồi mở popup
-function FocusController({ focusRequest, markerRefs }) {
+// Vẽ marker và gom cụm
+function ClusterLayer({ points, selectedId, onSelectPoint }) {
+    const map = useMap();
+    const [view, setView] = useState(null);
+
+    useMapEvents({
+        moveend: () => setView(readView(map))
+    });
+
+    useEffect(() => {
+        setView(readView(map));
+    }, [map]);
+
+    // Dựng chỉ mục gom cụm, chỉ dựng lại khi danh sách điểm đổi
+    const index = useMemo(() => {
+        const features = [];
+
+        for (const point of points) {
+            const lat = Number(point.lat);
+            const lng = Number(point.lng);
+
+            if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+
+            features.push({
+                type: "Feature",
+                properties: { ...point, lat, lng },
+                geometry: { type: "Point", coordinates: [lng, lat] }
+            });
+        }
+
+        const cluster = new Supercluster({
+            radius: 60,
+            maxZoom: CLUSTER_MAX_ZOOM,
+            minPoints: 2
+        });
+
+        cluster.load(features);
+
+        return cluster;
+    }, [points]);
+
+    const items = useMemo(() => {
+        if (!view) return [];
+
+        // Lấy rộng ra 25% để kéo bản đồ không bị hụt marker
+        const padLat = (view.north - view.south) * 0.25;
+        const padLng = (view.east - view.west) * 0.25;
+
+        const bbox = [
+            Math.max(-180, view.west - padLng),
+            Math.max(-85, view.south - padLat),
+            Math.min(180, view.east + padLng),
+            Math.min(85, view.north + padLat)
+        ];
+
+        return index.getClusters(bbox, Math.round(view.zoom));
+    }, [index, view]);
+
+    return (
+        <>
+            {items.map((item) => {
+                const [lng, lat] = item.geometry.coordinates;
+
+                if (item.properties.cluster) {
+                    const clusterId = item.properties.cluster_id;
+
+                    return (
+                        <Marker
+                            key={`c-${clusterId}`}
+                            position={[lat, lng]}
+                            icon={getClusterIcon(item.properties.point_count)}
+                            eventHandlers={{
+                                click: () => {
+                                    const zoom = Math.min(
+                                        index.getClusterExpansionZoom(clusterId),
+                                        18
+                                    );
+
+                                    map.flyTo([lat, lng], zoom, { duration: 0.5 });
+                                }
+                            }}
+                        />
+                    );
+                }
+
+                const point = item.properties;
+
+                // Trạm đang chọn được vẽ riêng ở dưới
+                if (String(point.id) === String(selectedId)) return null;
+
+                return (
+                    <Marker
+                        key={`s-${point.id}`}
+                        position={[lat, lng]}
+                        icon={getPointIcon(point.t, point.u === 1, false)}
+                        eventHandlers={{
+                            click: () => onSelectPoint?.(point)
+                        }}
+                    />
+                );
+            })}
+        </>
+    );
+}
+
+// Trạm đang chọn: luôn hiện, nằm trên cùng, kể cả khi đang bị gom trong cụm
+function SelectedMarker({ station }) {
+    if (!station) return null;
+
+    const latitude = Number(station.ViDo);
+    const longitude = Number(station.KinhDo);
+
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+        return null;
+    }
+
+    return (
+        <Marker
+            position={[latitude, longitude]}
+            icon={getPointIcon(
+                typeLetter(station.TenLoai),
+                station.ChuaXacMinh === true,
+                true
+            )}
+            zIndexOffset={1000}
+        />
+    );
+}
+
+// Cập nhật tâm và phạm vi bản đồ khi có vị trí tìm kiếm
+function MapUpdater({ location, radiusKm, fitTick }) {
     const map = useMap();
 
     useEffect(() => {
-        if (!focusRequest?.station) {
+        if (!location) return;
+
+        const latitude = Number(location.latitude);
+        const longitude = Number(location.longitude);
+
+        if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
             return;
         }
+
+        const bounds = L.latLng(latitude, longitude).toBounds(
+            radiusKm * 2000
+        );
+
+        map.fitBounds(bounds, {
+            padding: [35, 35],
+            maxZoom: 14,
+            animate: true
+        });
+    }, [location, radiusKm, fitTick, map]);
+
+    return null;
+}
+
+// Khi bấm trạm trong danh sách: bay đến trạm
+function FocusController({ focusRequest }) {
+    const map = useMap();
+
+    useEffect(() => {
+        if (!focusRequest?.station) return;
 
         const station = focusRequest.station;
         const latitude = Number(station.ViDo);
         const longitude = Number(station.KinhDo);
 
-        if (
-            !Number.isFinite(latitude) ||
-            !Number.isFinite(longitude)
-        ) {
+        if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
             return;
         }
 
@@ -162,29 +337,9 @@ function FocusController({ focusRequest, markerRefs }) {
             );
         }
 
-        // Đóng popup đang mở trước khi bay để tránh xung đột animation
         map.closePopup();
-
-        const openPopup = () => {
-            markerRefs.current[station.MaTram]?.openPopup();
-        };
-
-        const alreadyThere =
-            map.getZoom() === zoom &&
-            map.getCenter().distanceTo(center) < 1;
-
-        if (alreadyThere) {
-            openPopup();
-            return;
-        }
-
-        map.once("moveend", openPopup);
         map.flyTo(center, zoom, { duration: 0.8 });
-
-        return () => {
-            map.off("moveend", openPopup);
-        };
-    }, [focusRequest, map, markerRefs]);
+    }, [focusRequest, map]);
 
     return null;
 }
@@ -194,9 +349,7 @@ function RouteFitter({ route }) {
     const map = useMap();
 
     useEffect(() => {
-        if (!route?.coordinates?.length) {
-            return;
-        }
+        if (!route?.coordinates?.length) return;
 
         const bounds = L.latLngBounds(route.coordinates);
         const size = map.getSize();
@@ -204,7 +357,6 @@ function RouteFitter({ route }) {
 
         map.fitBounds(bounds, {
             paddingTopLeft: [40, 40],
-            // Thẻ thông tin nổi ở góc dưới bên phải (desktop) hoặc phía dưới (điện thoại)
             paddingBottomRight: isNarrow
                 ? [40, Math.round(size.y * 0.55)]
                 : [size.x >= 700 ? 350 : 40, 40],
@@ -216,68 +368,34 @@ function RouteFitter({ route }) {
     return null;
 }
 
-// Tạo vùng sáng bên trong, vùng tối bên ngoài bán kính
+// Viền nét đứt thể hiện bán kính tìm kiếm (không che tối phần bên ngoài)
 function RadiusHighlight({ location, radiusKm, enabled }) {
     const map = useMap();
 
     useEffect(() => {
-        if (!location || !enabled) {
-            return;
-        }
+        if (!location || !enabled) return;
 
         const latitude = Number(location.latitude);
         const longitude = Number(location.longitude);
 
-        if (
-            !Number.isFinite(latitude) ||
-            !Number.isFinite(longitude)
-        ) {
+        if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
             return;
         }
 
-        const circlePoints = getCirclePoints(
-            latitude,
-            longitude,
-            radiusKm
-        );
-
-        const outerBounds = [
-            [-85, -180],
-            [-85, 180],
-            [85, 180],
-            [85, -180]
-        ];
-
-        const darkOverlay = L.polygon(
-            [outerBounds, circlePoints],
-            {
-                stroke: false,
-                fillColor: "#101828",
-                fillOpacity: 0.58,
-                fillRule: "evenodd",
-                interactive: false
-            }
-        );
-
-        darkOverlay.addTo(map);
-
-        const radiusCircle = L.circle(
-            [latitude, longitude],
-            {
-                radius: radiusKm * 1000,
-                color: "#1687ff",
-                weight: 3,
-                opacity: 1,
-                fillColor: "#1687ff",
-                fillOpacity: 0.06,
-                interactive: false
-            }
-        );
+        const radiusCircle = L.circle([latitude, longitude], {
+            radius: radiusKm * 1000,
+            color: "#1687ff",
+            weight: 2,
+            opacity: 0.9,
+            dashArray: "8 8",
+            fillColor: "#1687ff",
+            fillOpacity: 0.07,
+            interactive: false
+        });
 
         radiusCircle.addTo(map);
 
         return () => {
-            map.removeLayer(darkOverlay);
             map.removeLayer(radiusCircle);
         };
     }, [map, location, radiusKm, enabled]);
@@ -285,144 +403,53 @@ function RadiusHighlight({ location, radiusKm, enabled }) {
     return null;
 }
 
-// Một marker trạm: icon chỉ tạo lại khi đổi trạng thái chọn
-function StationMarker({
-    station,
-    onSelectStation,
-    registerMarker
-}) {
-    const isCharging = station.TenLoai === "TRAM_SAC";
-
-    // Icon giữ nguyên, không đổi khi chọn trạm (tránh setIcon lúc đang mở popup)
-    const icon = useMemo(() => createStationIcon(station), [station]);
-
-    return (
-        <Marker
-            ref={(marker) => registerMarker(station.MaTram, marker)}
-            position={[
-                Number(station.ViDo),
-                Number(station.KinhDo)
-            ]}
-            icon={icon}
-            eventHandlers={{
-                click: () => {
-                    onSelectStation?.(station);
-                }
-            }}
-        >
-            <Popup>
-                <div className="station-popup">
-                    <strong>{station.Ten}</strong>
-
-                    <p>{station.DiaChi || "Chưa có địa chỉ"}</p>
-
-                    <div className="popup-type">
-                        {isCharging
-                            ? "⚡ Trạm sạc điện"
-                            : "⛽ Trạm nhiên liệu"}
-                    </div>
-
-                    {station.ChuaXacMinh && (
-                        <span className="popup-unverified">
-                            Chưa xác minh
-                        </span>
-                    )}
-
-                    {station.KhoangCachKm != null && (
-                        <p className="popup-distance">
-                            Cách bạn:{" "}
-                            {Number(station.KhoangCachKm).toFixed(2)} km
-                        </p>
-                    )}
-
-                    <button
-                        type="button"
-                        onClick={() => onSelectStation?.(station)}
-                    >
-                        Xem thông tin trạm
-                    </button>
-                </div>
-            </Popup>
-        </Marker>
-    );
-}
+// ======================================================
+// BẢN ĐỒ
+// ======================================================
 
 function MapView({
-    stations = [],
+    points = [],
     location = null,
-    onSelectStation,
+    onSelectPoint,
+    onViewChange,
     selectedStation = null,
     focusRequest = null,
     route = null,
     radiusKm = 20,
-    searchMode = "all"
+    fitTick = 0,
+    showRadius = false
 }) {
-    // Lưu marker theo mã trạm để mở popup bằng code
-    const markerRefs = useRef({});
-
-    const registerMarker = (id, marker) => {
-        if (marker) {
-            markerRefs.current[id] = marker;
-        } else {
-            delete markerRefs.current[id];
-        }
-    };
-
-    // Làm nổi marker được chọn bằng class CSS, không đụng đến icon của Leaflet
-    useEffect(() => {
-        Object.values(markerRefs.current).forEach((marker) => {
-            marker.getElement()?.classList.remove("selected-marker");
-        });
-
-        if (selectedStation) {
-            markerRefs.current[selectedStation.MaTram]
-                ?.getElement()
-                ?.classList.add("selected-marker");
-        }
-    }, [selectedStation, stations]);
-
-    // useMemo để mảng không đổi qua mỗi lần render,
-    // nếu không MapUpdater sẽ zoom lại vòng tròn mỗi khi Home render
-    const validStations = useMemo(
-        () =>
-            stations.filter(
-                (station) =>
-                    Number.isFinite(Number(station.ViDo)) &&
-                    Number.isFinite(Number(station.KinhDo))
-            ),
-        [stations]
-    );
-
     return (
         <div className="map-container">
             <MapContainer
                 center={DEFAULT_CENTER}
-                zoom={13}
+                zoom={DEFAULT_ZOOM}
+                maxZoom={MAX_MAP_ZOOM}
                 scrollWheelZoom={true}
                 className="ev-leaflet-map"
             >
                 <TileLayer
+                    maxZoom={MAX_MAP_ZOOM}
                     attribution='Tiles &copy; Esri &mdash; Source: Esri, HERE, Garmin, USGS, Intermap, INCREMENT P, NRCan, Esri Japan, METI, Esri China (Hong Kong), and the GIS User Community'
                     url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}"
                 />
 
                 <MapUpdater
                     location={location}
-                    stations={validStations}
                     radiusKm={radiusKm}
+                    fitTick={fitTick}
                 />
 
-                <FocusController
-                    focusRequest={focusRequest}
-                    markerRefs={markerRefs}
-                />
+                <FocusController focusRequest={focusRequest} />
 
                 <RouteFitter route={route} />
+
+                <ViewReporter onViewChange={onViewChange} />
 
                 <RadiusHighlight
                     location={location}
                     radiusKm={radiusKm}
-                    enabled={!!location}
+                    enabled={showRadius && !!location}
                 />
 
                 {/* Tuyến đường: viền trắng bên dưới, đường màu bên trên */}
@@ -453,21 +480,17 @@ function MapView({
                     </>
                 )}
 
-                {validStations.map((station) => (
-                    <StationMarker
-                        key={station.MaTram}
-                        station={station}
-                        onSelectStation={onSelectStation}
-                        registerMarker={registerMarker}
-                    />
-                ))}
+                <ClusterLayer
+                    points={points}
+                    selectedId={selectedStation?.MaTram}
+                    onSelectPoint={onSelectPoint}
+                />
+
+                <SelectedMarker station={selectedStation} />
 
                 {location && (
                     <Marker
-                        position={[
-                            location.latitude,
-                            location.longitude
-                        ]}
+                        position={[location.latitude, location.longitude]}
                         icon={currentLocationIcon}
                     >
                         <Popup>Vị trí hiện tại của bạn</Popup>

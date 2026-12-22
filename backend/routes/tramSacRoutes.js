@@ -1,4 +1,3 @@
-
 const express = require("express");
 const router = express.Router();
 
@@ -9,6 +8,10 @@ const osmController = require("../controllers/osmController");
 router.get("/", tramSacController.getAllStations);
 router.get("/search", tramSacController.searchStations);
 router.get("/nearby", tramSacController.getNearbyStations);
+
+// Dữ liệu cho bản đồ
+router.get("/map", tramSacController.getMapPoints);
+router.get("/in-bounds", tramSacController.getStationsInBounds);
 
 // Danh mục loại trạm
 router.get("/categories", tramSacController.getStationCategories);

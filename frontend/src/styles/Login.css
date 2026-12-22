@@ -1,0 +1,163 @@
+.auth-page {
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    background: #edf3f5;
+}
+
+.auth-main,
+.admin-main {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 32px 16px;
+}
+
+.admin-main {
+    align-items: flex-start;
+}
+
+.auth-card,
+.admin-card {
+    width: 100%;
+    max-width: 440px;
+    padding: 28px 28px 24px;
+    background: #ffffff;
+    border-radius: 16px;
+    box-shadow: 0 10px 30px rgba(28, 58, 75, 0.08);
+}
+
+.admin-card {
+    max-width: 760px;
+}
+
+.auth-tabs {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 20px;
+}
+
+.auth-tabs button {
+    flex: 1;
+    padding: 10px;
+    border: 1px solid #e4e9ed;
+    border-radius: 8px;
+    background: #ffffff;
+    color: #657582;
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+}
+
+.auth-tabs button.active {
+    background: #edf5e4;
+    border-color: #8eb85b;
+    color: #5d8734;
+}
+
+.auth-card h1,
+.admin-card h1 {
+    margin-bottom: 6px;
+    color: #173448;
+    font-size: 22px;
+}
+
+.auth-sub {
+    margin-bottom: 18px;
+    color: #82909a;
+    font-size: 13px;
+    line-height: 1.7;
+}
+
+.auth-field {
+    margin-bottom: 14px;
+}
+
+.auth-field label {
+    display: block;
+    margin-bottom: 6px;
+    color: #536a79;
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 1px;
+}
+
+.auth-field input {
+    width: 100%;
+    height: 46px;
+    padding: 0 12px;
+    border: 1px solid #dce4e9;
+    border-radius: 9px;
+    color: #173448;
+    font-family: inherit;
+    font-size: 14px;
+    outline: none;
+}
+
+.auth-field input:focus {
+    border-color: #82ad4b;
+}
+
+.auth-hint {
+    margin-top: 5px;
+    color: #98a4ac;
+    font-size: 11px;
+}
+
+.auth-error {
+    margin-bottom: 14px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: #fff6e8;
+    color: #b4772c;
+    font-size: 13px;
+    line-height: 1.5;
+}
+
+.auth-submit {
+    width: 100%;
+    height: 48px;
+    border: none;
+    border-radius: 9px;
+    background: #17394d;
+    color: #ffffff;
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: 0.2s;
+}
+
+.auth-submit:hover {
+    background: #6e9e3c;
+}
+
+.auth-submit:disabled {
+    opacity: 0.7;
+    cursor: wait;
+}
+
+.auth-loading,
+.auth-forbidden {
+    min-height: 60vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    color: #657582;
+    font-family: 'Be Vietnam Pro', sans-serif;
+}
+
+.auth-forbidden h2 {
+    color: #173448;
+    font-size: 18px;
+}
+
+.auth-forbidden a {
+    color: #5d8734;
+    font-weight: 700;
+    text-decoration: none;
+}
